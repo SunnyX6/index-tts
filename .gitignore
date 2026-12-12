@@ -1,6 +1,8 @@
 # Development Tools.
 .mypy_cache/
 .ruff_cache/
+.pytest_cache/
+.pycache/
 __pycache__/
 .idea/
 .vscode/
@@ -9,6 +11,7 @@ __pycache__/
 .venv*/
 venv*/
 conda_env*/
+/py3[0-9]*/
 
 # Python Bytecode.
 *.py[cod]
@@ -26,9 +29,25 @@ desktop.ini
 
 # IndexTTS.
 /cache/
-/checkpoints*/*
-!/checkpoints*/*.yaml
+/checkpoints*/
 /outputs/
+/models/
+/data/
+/hf_cache/
+/.cache/
+/logs/
+/pid
+*.log
+
+# 模型权重与训练检查点。
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+*.bin
+*.t7
+*.onnx
+*.gguf
 
 # Example audio files (downloaded on demand, not stored in git)
 /examples/*.wav

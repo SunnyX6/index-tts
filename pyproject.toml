@@ -33,6 +33,10 @@ dependencies = [
   "cython==3.0.7",
   "descript-audiotools==0.7.2",
   "einops>=0.8.1",
+  "av>=14,<16",
+  "fastapi>=0.116,<0.117",
+  "faster-whisper>=1.1,<2",
+  "huggingface-hub>=0.34,<1",
   "ffmpeg-python==0.2.0",
   "fugashi>=1.2.0",
   "unidic-lite>=1.0.0",
@@ -49,8 +53,11 @@ dependencies = [
   "omegaconf>=2.3.0",
   "opencv-python==4.9.0.80",
   "pandas==2.3.2",
+  "peft==0.15.2",
+  "python-multipart>=0.0.20,<0.1",
   "safetensors==0.5.2",
   "sentencepiece>=0.2.1",
+  "soundfile>=0.13,<0.14",
   "tensorboard==2.20.0",
   "textstat>=0.7.10",
   "tokenizers==0.21.0",
@@ -59,6 +66,7 @@ dependencies = [
   "requests>=2.28",
   "tqdm>=4.67.1",
   "transformers==4.52.1",
+  "uvicorn>=0.35,<0.36",
   "openai-whisper>=20231117",
   "fugashi[unidic-lite]",
 
@@ -91,6 +99,7 @@ torch_compile = [
 ]
 test = [
   "pytest>=7.0",
+  "httpx>=0.28,<0.29",
 ]
 
 [tool.pytest.ini_options]
@@ -106,12 +115,19 @@ Repository = "https://github.com/index-tts/index-tts.git"
 # Set the installed binary names and entry points.
 indextts = "indextts.cli:main"
 indextts2 = "indextts.cli_v2:main"
+indextts-api = "main:main"
 
 [build-system]
 # How to build the project as a CLI tool or PyPI package.
 # NOTE: Use `uv tool install -e .` to install the package as a CLI tool.
 requires = ["hatchling >= 1.27.0"]
 build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["indextts", "api", "asr"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"main.py" = "main.py"
 
 [tool.uv.extra-build-dependencies]
 # Build against our CUDA-enabled PyTorch: DeepSpeed picks its GPU targets from it,

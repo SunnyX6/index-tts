@@ -1,7 +1,7 @@
 import os
+from dataclasses import dataclass
 from subprocess import CalledProcessError
 
-os.environ['HF_HUB_CACHE'] = './checkpoints/hf_cache'
 import json
 import re
 import time
@@ -19,13 +19,12 @@ from omegaconf import OmegaConf
 
 from indextts.codec.models import EnhancedCodec
 from indextts.gpt.model_v2 import UnifiedVoice
-from indextts.utils.checkpoint import load_checkpoint
 from indextts.utils.front import TextNormalizer
 from indextts.utils.tokenizer import get_tokenizer, lang_to_token
 from indextts.utils.ja_g2p import JapaneseG2PProcessor
 from indextts.utils.nemo_tn import normalize_text as nemo_text_normalize
 
-from indextts.s2mel.modules.commons import load_checkpoint2, MyModel
+from indextts.s2mel.modules.commons import MyModel
 from indextts.s2mel.modules.bigvgan import bigvgan
 from indextts.s2mel.modules.campplus.DTDNN import CAMPPlus
 from indextts.s2mel.modules.audio import mel_spectrogram
@@ -34,6 +33,14 @@ from modelscope import AutoModelForCausalLM
 from transformers import SeamlessM4TFeatureExtractor, Wav2Vec2BertModel
 import random
 import torch.nn.functional as F
+
+
+@dataclass(frozen=True, eq=False)
+class AudioPrompt:
+    waveform: object
+    sample_rate: int
+    cache_key: str
+
 
 PRONUNCIATION_ANNOTATION_PATTERN = re.compile(r'<([^|>\n]+)\|([^>\n]+)>')
 """
@@ -114,6 +121,8 @@ class IndexTTS2:
             print(">> Be patient, it may take a while to run in CPU mode.")
 
         self.cfg = OmegaConf.load(cfg_path)
+        if str(self.cfg.version) != "2.5":
+            raise ValueError("此入口只支持 IndexTTS 2.5 模型")
         self.model_dir = model_dir
         self.dtype = torch.bfloat16 if self.use_bf16 else None
         self.stop_mel_token = self.cfg.gpt.stop_mel_token
@@ -137,7 +146,7 @@ class IndexTTS2:
 
         self.gpt = UnifiedVoice(**self.cfg.gpt, use_accel=self.use_accel, spk_cond_mode="campplus")
         self.gpt_path = os.path.join(self.model_dir, self.cfg.gpt_checkpoint)
-        load_checkpoint(self.gpt, self.gpt_path)
+        self.gpt.load_state_dict(torch.load(self.gpt_path, map_location="cpu", weights_only=True), strict=True)
         self.gpt = self.gpt.to(self.device)
         if self.use_bf16:
             self.gpt.eval().bfloat16()
@@ -167,9 +176,7 @@ class IndexTTS2:
 
         w2v_bert_dir = os.path.join(self.model_dir, "hf_cache", "w2v-bert-2.0")
         if not os.path.isdir(w2v_bert_dir):
-            from indextts.utils.model_download import ensure_models_available
-            aux_paths = ensure_models_available(self.model_dir)
-            w2v_bert_dir = aux_paths["w2v_bert"]
+            raise FileNotFoundError(f"缺少本地语义模型：{w2v_bert_dir}")
         self.extract_features = SeamlessM4TFeatureExtractor.from_pretrained(w2v_bert_dir, local_files_only=True)
         self.semantic_model = Wav2Vec2BertModel.from_pretrained(w2v_bert_dir, local_files_only=True)
         self.semantic_model = self.semantic_model.to(self.device)
@@ -188,14 +195,10 @@ class IndexTTS2:
 
         s2mel_path = os.path.join(self.model_dir, self.cfg.s2mel_checkpoint)
         s2mel = MyModel(self.cfg.s2mel)
-        s2mel, _, _, _ = load_checkpoint2(
-            s2mel,
-            None,
-            s2mel_path,
-            load_only_params=True,
-            ignore_modules=[],
-            is_distributed=False,
-        )
+        s2mel_weights = torch.load(s2mel_path, map_location="cpu", weights_only=True)["net"]
+        for name, module in s2mel.models.items():
+            module.load_state_dict(s2mel_weights[name], strict=True)
+        del s2mel_weights
         self.s2mel = s2mel.to(self.device)
         self.s2mel.models['cfm'].estimator.setup_caches(max_batch_size=1, max_seq_length=8192)
 
@@ -211,9 +214,7 @@ class IndexTTS2:
         # load campplus_model
         campplus_ckpt_path = os.path.join(self.model_dir, "hf_cache", "campplus_cn_common.bin")
         if not os.path.isfile(campplus_ckpt_path):
-            from indextts.utils.model_download import ensure_models_available
-            aux_paths = ensure_models_available(self.model_dir)
-            campplus_ckpt_path = aux_paths["campplus"]
+            raise FileNotFoundError(f"缺少本地声纹模型：{campplus_ckpt_path}")
         campplus_model = CAMPPlus(feat_dim=80, embedding_size=192)
         campplus_model.load_state_dict(torch.load(campplus_ckpt_path, map_location="cpu"))
         self.campplus_model = campplus_model.to(self.device)
@@ -222,9 +223,7 @@ class IndexTTS2:
 
         bigvgan_dir = os.path.join(self.model_dir, "hf_cache", "bigvgan")
         if not os.path.isdir(bigvgan_dir):
-            from indextts.utils.model_download import ensure_models_available
-            aux_paths = ensure_models_available(self.model_dir)
-            bigvgan_dir = aux_paths["bigvgan"]
+            raise FileNotFoundError(f"缺少本地声码器：{bigvgan_dir}")
         self.bigvgan = bigvgan.BigVGAN.from_pretrained(bigvgan_dir, use_cuda_kernel=self.use_cuda_kernel)
         self.bigvgan = self.bigvgan.to(self.device)
         self.bigvgan.remove_weight_norm()
@@ -264,7 +263,13 @@ class IndexTTS2:
         }
         self.mel_fn = lambda x: mel_spectrogram(x, **mel_fn_args)
 
-        # 缓存参考音频：
+        self.clear_reference_cache()
+
+        # 进度引用显示（可选）
+        self.gr_progress = None
+        self.model_version = self.cfg.version if hasattr(self.cfg, "version") else None
+
+    def clear_reference_cache(self):
         self.cache_spk_cond = None
         self.cache_s2mel_style = None
         self.cache_s2mel_prompt = None
@@ -272,10 +277,6 @@ class IndexTTS2:
         self.cache_emo_cond = None
         self.cache_emo_audio_prompt = None
         self.cache_mel = None
-
-        # 进度引用显示（可选）
-        self.gr_progress = None
-        self.model_version = self.cfg.version if hasattr(self.cfg, "version") else None
 
     @torch.no_grad()
     def get_emb(self, input_features, attention_mask):
@@ -394,7 +395,13 @@ class IndexTTS2:
             self.gr_progress(value, desc=desc)
 
     def _load_and_cut_audio(self,audio_path,max_audio_length_seconds,verbose=False,sr=None):
-        if not sr:
+        if isinstance(audio_path, AudioPrompt):
+            target_rate = sr or 22050
+            audio = audio_path.waveform
+            if audio_path.sample_rate != target_rate:
+                audio = librosa.resample(audio, orig_sr=audio_path.sample_rate, target_sr=target_rate)
+            sr = target_rate
+        elif not sr:
             audio, sr = librosa.load(audio_path)
         else:
             audio, _ = librosa.load(audio_path,sr=sr)
@@ -406,6 +413,22 @@ class IndexTTS2:
                 print(f"Audio too long ({audio.shape[1]} samples), truncating to {max_audio_samples} samples")
             audio = audio[:, :max_audio_samples]
         return audio, sr
+
+    def normalize_text(self, text, lang, text_normalization=True):
+        text = self.text_process.clean_pattern.sub(lambda x: self.text_process.char_rep_map[x.group()], text)
+        if text_normalization:
+            if lang.lower() in ['zh', 'zhen', 'en']:
+                text = self.text_process.normalize(text)
+            elif lang.lower() in ['ja', 'es']:
+                text = nemo_text_normalize(text, lang.lower())
+        if lang.lower() in ['ja', 'zh', 'zhen', 'en']:
+            text = text.lower()
+        if lang.lower() == 'es':
+            text = text.upper()
+        text = apply_pronunciation_annotations(text)
+        if lang.lower() == 'ja':
+            text = self.ja_text_process.process_ja_text(text)
+        return re.sub(r'<\|([^|]+)\|>', lambda m: f'<|{m.group(1).upper()}|>', text)
 
     SPLIT_PROTECTED_PATTERN = re.compile(r'<\|SPECIAL_TOKEN_\d+\|>.*?<\|SPECIAL_TOKEN_\d+\|>')
 
@@ -522,9 +545,10 @@ class IndexTTS2:
                 result = None
                 for result in gen:
                     pass
-                if result is not None and isinstance(result, tuple):
-                    sr, wav_data = result
-                    all_wavs.append(torch.from_numpy(wav_data.T).to(torch.int16))
+                if result is None:
+                    raise RuntimeError("当前分段没有生成音频")
+                sr, wav_data = result
+                all_wavs.append(torch.from_numpy(wav_data.T).to(torch.int16))
             if all_wavs:
                 silence = torch.zeros(1, int(sampling_rate * interval_silence / 1000), dtype=torch.int16)
                 wav_parts = []
@@ -543,7 +567,7 @@ class IndexTTS2:
                     return output_path
                 else:
                     return (sampling_rate, wav.numpy().T)
-            return None
+            raise RuntimeError("输入文本没有生成音频")
 
         if stream_return:
             return self.infer_generator(
@@ -554,22 +578,25 @@ class IndexTTS2:
                 verbose, max_text_tokens_per_segment, stream_return, more_segment_before, duration_factor=duration_factor, text_normalization=text_normalization, **generation_kwargs
             )
         else:
-            try:
-                return list(self.infer_generator(
-                    spk_audio_prompt, text, output_path, lang,
-                    emo_audio_prompt, emo_alpha,
-                    emo_vector,
-                    use_emo_text, emo_text, use_random, interval_silence,
-                    verbose, max_text_tokens_per_segment, stream_return, more_segment_before, duration_factor=duration_factor, text_normalization=text_normalization, **generation_kwargs
-                ))[0]
-            except IndexError:
-                return None
+            results = list(self.infer_generator(
+                spk_audio_prompt, text, output_path, lang,
+                emo_audio_prompt, emo_alpha,
+                emo_vector,
+                use_emo_text, emo_text, use_random, interval_silence,
+                verbose, max_text_tokens_per_segment, stream_return, more_segment_before, duration_factor=duration_factor, text_normalization=text_normalization, **generation_kwargs
+            ))
+            if not results:
+                raise RuntimeError("输入文本没有生成音频")
+            return results[0]
 
 
     def infer_generator(self, spk_audio_prompt, text, output_path, lang,
               emo_audio_prompt=None, emo_alpha=1.0, emo_vector=None,
               use_emo_text=False, emo_text=None, use_random=False, interval_silence=200,
               verbose=False, max_text_tokens_per_segment=120, stream_return=False, quick_streaming_tokens=0, duration_factor=1.0, text_normalization=True, **generation_kwargs):
+        ensure_active = generation_kwargs.pop("ensure_active", None)
+        if ensure_active is not None:
+            ensure_active()
         print(">> starting inference...")
         self._set_gr_progress(0, "starting inference...")
         if verbose:
@@ -615,8 +642,10 @@ class IndexTTS2:
             # must always use alpha=1.0 when we don't have an external reference voice
             emo_alpha = 1.0
 
-        # 如果参考音频改变了，才需要重新生成, 提升速度
-        if self.cache_spk_cond is None or self.cache_spk_audio_prompt != spk_audio_prompt:
+        spk_key = spk_audio_prompt.cache_key if isinstance(spk_audio_prompt, AudioPrompt) else os.fspath(spk_audio_prompt)
+        emo_key = emo_audio_prompt.cache_key if isinstance(emo_audio_prompt, AudioPrompt) else os.fspath(emo_audio_prompt)
+        # 上传音频按内容标识缓存，避免数组比较和临时文件。
+        if self.cache_spk_cond is None or self.cache_spk_audio_prompt != spk_key:
             if self.cache_spk_cond is not None:
                 self.cache_spk_cond = None
                 self.cache_s2mel_style = None
@@ -639,7 +668,6 @@ class IndexTTS2:
             ref_mel = self.mel_fn(audio_22k.to(spk_cond_emb.device).float())
             ref_target_lengths = torch.LongTensor([ref_mel.size(2)]).to(ref_mel.device)
 
-            audio_16k = torchaudio.transforms.Resample(sr, 16000)(self._load_and_cut_audio(spk_audio_prompt, 15, verbose)[0])
             feat = torchaudio.compliance.kaldi.fbank(audio_16k.to(ref_mel.device),
                                                     num_mel_bins=80,
                                                     dither=0,
@@ -657,7 +685,7 @@ class IndexTTS2:
             self.cache_spk_cond = spk_cond_emb
             self.cache_s2mel_style = style
             self.cache_s2mel_prompt = prompt_condition
-            self.cache_spk_audio_prompt = spk_audio_prompt
+            self.cache_spk_audio_prompt = spk_key
             self.cache_mel = ref_mel
         else:
             style = self.cache_s2mel_style
@@ -678,7 +706,7 @@ class IndexTTS2:
             emovec_mat = torch.sum(emovec_mat, 0)
             emovec_mat = emovec_mat.unsqueeze(0)
 
-        if self.cache_emo_cond is None or self.cache_emo_audio_prompt != emo_audio_prompt:
+        if self.cache_emo_cond is None or self.cache_emo_audio_prompt != emo_key:
             if self.cache_emo_cond is not None:
                 self.cache_emo_cond = None
                 torch.cuda.empty_cache()
@@ -691,31 +719,14 @@ class IndexTTS2:
             emo_cond_emb = self.get_emb(emo_input_features, emo_attention_mask)
 
             self.cache_emo_cond = emo_cond_emb
-            self.cache_emo_audio_prompt = emo_audio_prompt
+            self.cache_emo_audio_prompt = emo_key
         else:
             emo_cond_emb = self.cache_emo_cond
 
         self._set_gr_progress(0.1, "text processing...")
         lang_prefix = f'<|{lang.lower()}|> '
 
-        text = self.text_process.clean_pattern.sub(lambda x: self.text_process.char_rep_map[x.group()], text)
-
-        if text_normalization:
-            if lang.lower() in ['zh', 'zhen', 'en']:
-                text = self.text_process.normalize(text)
-            elif lang.lower() in ['ja', 'es']:
-                text = nemo_text_normalize(text, lang.lower())
-            print(f'text after normalization: {text}')
-
-        if lang.lower() in ['ja', 'zh', 'zhen', 'en']:
-            text = text.lower()
-        if lang.lower() == 'es':
-            text = text.upper()
-        text = apply_pronunciation_annotations(text)
-
-        if lang.lower() == 'ja':
-            text = self.ja_text_process.process_ja_text(text)
-        text = re.sub(r'<\|([^|]+)\|>', lambda m: f'<|{m.group(1).upper()}|>', text)
+        text = self.normalize_text(text, lang, text_normalization)
         segments = self.split_text_by_tokens(text, max_text_tokens_per_segment, lang_prefix)
         segments_count = len(segments)
         segment_tokens = []
@@ -746,6 +757,8 @@ class IndexTTS2:
         has_warned = False
         silence = None # for stream_return
         for seg_idx, text_tokens in enumerate(segment_tokens):
+            if ensure_active is not None:
+                ensure_active()
             self._set_gr_progress(0.2 + 0.7 * seg_idx / segments_count,
                                   f"speech synthesis {seg_idx + 1}/{segments_count}...")
             if verbose:
@@ -777,7 +790,7 @@ class IndexTTS2:
                         emo_vec=emovec,
                         campplus_embedding=style,
                         wav=spk_audio_prompt,
-                        do_sample=True,
+                        do_sample=do_sample,
                         top_p=top_p,
                         top_k=top_k,
                         temperature=temperature,
@@ -841,7 +854,8 @@ class IndexTTS2:
                                                                    torch.LongTensor([cat_condition.size(1)]).to(
                                                                        cond.device),
                                                                    ref_mel, style, None, diffusion_steps,
-                                                                   inference_cfg_rate=inference_cfg_rate)
+                                                                   inference_cfg_rate=inference_cfg_rate,
+                                                                   ensure_active=ensure_active)
                     vc_target = vc_target[:, :, ref_mel.size(-1):]
                     s2mel_time += time.perf_counter() - m_start_time
 
@@ -861,6 +875,8 @@ class IndexTTS2:
                     if silence == None:
                         silence = self.interval_silence(wavs, sampling_rate=sampling_rate, interval_silence=interval_silence)
                     yield silence
+        if ensure_active is not None:
+            ensure_active()
         end_time = time.perf_counter()
 
         self._set_gr_progress(0.9, "saving audio...")
